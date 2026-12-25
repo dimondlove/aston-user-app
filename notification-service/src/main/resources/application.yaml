@@ -1,0 +1,8 @@
+spring:
+    application:
+        name: notification-service
+    config:
+        import: configserver:${CONFIG_SERVER_URL:http://localhost:8888}
+    mail:
+        username: ${MAIL_USERNAME}
+        password: ${MAIL_PASSWORD}

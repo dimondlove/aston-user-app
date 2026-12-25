@@ -1,0 +1,37 @@
+server:
+    port: 8080
+
+spring:
+    cloud:
+        gateway:
+            server:
+                webflux:
+                    routes:
+                        - id: user-service
+                          uri: lb://user-service
+                          predicates:
+                              - Path=/api/users/**,/api
+                          filters:
+                              - name: CircuitBreaker
+                                args:
+                                    name: userServiceCircuitBreaker
+                                    fallbackUri: forward:/fallback/users
+
+                        - id: notification-service
+                          uri: lb://notification-service
+                          predicates:
+                              - Path=/api/notifications/**
+                          filters:
+                              - name: CircuitBreaker
+                                args:
+                                    name: notificationServiceCircuitBreaker
+                                    fallbackUri: forward:/fallback/notifications
+
+# параметры circuit breaker (читаются в CircuitBreakerConfiguration)
+gateway:
+    circuit-breaker:
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        timeout: 5s
