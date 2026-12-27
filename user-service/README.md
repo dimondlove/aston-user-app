@@ -2,60 +2,88 @@
 
 REST API для управления пользователями на Spring Boot 4, Spring Data JPA и PostgreSQL. Один из микросервисов системы: регистрируется в Eureka, получает настройки от config-server и доступен клиентам через api-gateway. При создании или удалении пользователя отправляет событие в Apache Kafka, по которому `notification-service` рассылает email-уведомления.
 
+Описание всей системы, схема взаимодействия модулей и запуск в Docker Compose: [корневой README](../README.md).
+
 ## Стек
 
 - Java 17
-- Spring Boot 4.0.11 (Web MVC, Data JPA, Validation)
+- Spring Boot 4.0.11 (Web MVC, Data JPA, Validation, Actuator)
 - Spring Cloud 2025.1.6 (Config Client, Netflix Eureka Client)
 - Spring Kafka (Kafka Producer)
 - Spring HATEOAS (ссылки в формате HAL)
 - springdoc-openapi (Swagger UI)
-- PostgreSQL 16 (в Docker)
-- Apache Kafka (в Docker, KRaft)
+- PostgreSQL 16
 - JUnit 5, Mockito, MockMvc, Testcontainers
 
 ## Требования
 
-- JDK 17+
-- Docker и Docker Compose
-- Maven (или запуск из IntelliJ IDEA)
+- JDK 17+ и Maven 3.9+ (или IntelliJ IDEA со встроенным Maven), если сервис запускается из IDE
+- Docker и Docker Compose (PostgreSQL, Kafka и интеграционные тесты)
 
-## Архитектура системы
-
-Система состоит из двух микросервисов и трёх инфраструктурных модулей.
+## Роль в системе
 
 ```text
-                         клиент
-                           |
-                           v
-                   +---------------+  настройки   +---------------+
-                   |  api-gateway  |------------->| config-server |
-                   |     :8080     |              |     :8888     |
-                   +-------+-------+              +-------+-------+
-                           | lb://                        ^
-                           v                              | настройки
-                   +---------------+                      |
-                   |discovery-server| <---- регистрация --+---- user-service :8082
-                   |  Eureka :8761  | <---- регистрация ------- notification-service :8081
-                   +---------------+
-
-   user-service ---- событие CREATED / DELETED ----> Apache Kafka (user-events)
-                                                          |
-                                                          v
-                                                 notification-service ---> email
+            клиент
+              |
+              v
+        api-gateway :8080
+              |  lb://user-service
+              v
+        user-service :8082 ------> PostgreSQL :5432
+              |
+              | события CREATED / DELETED
+              v
+        Apache Kafka (topic user-events) ------> notification-service
 ```
 
-| Компонент              | Порт | Назначение                                            |
-|------------------------|------|-------------------------------------------------------|
-| `api-gateway`          | 8080 | единая точка входа, маршрутизация, circuit breaker    |
-| `user-service`         | 8082 | управление пользователями (этот проект)               |
-| `notification-service` | 8081 | email-уведомления                                     |
-| `discovery-server`     | 8761 | Eureka: обнаружение сервисов                          |
-| `config-server`        | 8888 | Spring Cloud Config: внешняя конфигурация             |
-| PostgreSQL             | 5432 | база данных                                           |
-| Apache Kafka           | 9092 | брокер сообщений                                      |
+Порт сервиса: **8082**. Клиенты обращаются к API через шлюз (`http://localhost:8080/api/...`), напрямую сервис доступен на `http://localhost:8082`: это удобно для отладки и Swagger UI.
 
-Клиенты обращаются к API через шлюз: `http://localhost:8080/api/...`. Напрямую сервис доступен на `http://localhost:8082`, это удобно для отладки и Swagger UI.
+## Запуск
+
+### В составе всей системы (Docker Compose)
+
+Из корня репозитория:
+
+```bash
+docker compose up -d --build
+```
+
+Будут запущены все модули и инфраструктура. Подробности и проверка работы описаны в [корневом README](../README.md). Пересобрать и перезапустить только этот сервис:
+
+```bash
+docker compose up -d --build user-service
+```
+
+В контейнере сервис запускается с профилем `docker`: адрес БД и Kafka берутся из контейнерной сети (`postgres:5432`, `kafka:29092`).
+
+### Из IDE (режим разработки)
+
+1. Из корня репозитория запусти PostgreSQL и Kafka (топик `user-events` создаст контейнер `kafka-init`):
+
+   ```bash
+   docker compose up -d postgres kafka kafka-init
+   ```
+
+   Таблица `users` создаётся автоматически из `init.sql` (лежит в корне этого модуля) при первом запуске БД.
+
+2. Запусти `discovery-server`, затем `config-server`.
+3. Запусти `UserServiceApplication` из IDE или из папки модуля:
+
+   ```bash
+   mvn spring-boot:run
+   ```
+
+Сервис стартует на `http://localhost:8082` и появится в дашборде Eureka (http://localhost:8761).
+
+Параметры подключения к PostgreSQL:
+
+| Параметр | Значение     |
+|----------|--------------|
+| Хост     | localhost    |
+| Порт     | 5432         |
+| База     | user_service |
+| Логин    | postgres     |
+| Пароль   | postgres     |
 
 ## Конфигурация
 
@@ -68,9 +96,11 @@ spring.application.name=user-service
 spring.config.import=configserver:${CONFIG_SERVER_URL:http://localhost:8888}
 ```
 
-Адрес config-server можно переопределить переменной окружения `CONFIG_SERVER_URL` (по умолчанию `http://localhost:8888`).
+Адрес config-server можно переопределить переменной окружения `CONFIG_SERVER_URL` (по умолчанию `http://localhost:8888`, в Docker `http://config-server:8888`).
 
-Остальные настройки лежат в `config-server` в файле `configurations/user-service.properties`:
+Остальные настройки лежат в `config-server`, в папке `configurations`:
+
+`user-service.properties` (все режимы):
 
 ```properties
 server.port=8082
@@ -95,143 +125,20 @@ springdoc.swagger-ui.path=/swagger-ui.html
 springdoc.swagger-ui.operations-sorter=method
 ```
 
-Общие настройки регистрации в Eureka лежат в `configurations/application.yml` и применяются ко всем сервисам.
+`user-service-docker.properties` (добавляется при профиле `docker`, переопределяет адреса):
 
-Проверить, какие настройки отдаёт config-server: `http://localhost:8888/user-service/default`.
-
-Config-server должен быть запущен до сервиса, иначе `user-service` не стартует (это сознательное поведение).
-
-## Запуск
-
-### 1. База данных и Kafka
-
-В корне проекта лежат `docker-compose.yml` и `init.sql`. Таблица `users` создаётся автоматически из `init.sql` при первом запуске.
-
-В `docker-compose.yml` должен быть настроен сервис PostgreSQL и добавлен Kafka.
-
-Пример конфигурации Kafka (добавить в существующий `docker-compose.yml`, сохранив настройки PostgreSQL):
-
-```yaml
-  kafka:
-    image: apache/kafka:3.9.1
-    container_name: kafka
-    ports:
-      - "9092:9092"
-    environment:
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
-
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-
-      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-
-    volumes:
-      - kafka-data:/var/lib/kafka/data
+```properties
+spring.datasource.url=jdbc:postgresql://postgres:5432/user_service
+spring.kafka.bootstrap-servers=kafka:29092
 ```
 
-В секцию `volumes` верхнего уровня добавь:
+Общие настройки регистрации в Eureka лежат в `application.yml` и `application-docker.yml` на config-server.
 
-```yaml
-  kafka-data:
-```
-
-Запуск PostgreSQL и Kafka:
-
-```bash
-docker compose up -d
-```
-
-Проверить состояние контейнеров и логи:
-
-```bash
-docker compose ps
-docker logs -f kafka
-docker compose logs -f postgres
-```
-
-Параметры подключения к PostgreSQL (совпадают с `user-service.properties` на config-server):
-
-| Параметр | Значение     |
-|----------|--------------|
-| Хост     | localhost    |
-| Порт     | 5432         |
-| База     | user_service |
-| Логин    | postgres     |
-| Пароль   | postgres     |
-
-### 2. Создание Kafka Topic
-
-Для обмена событиями используется топик `user-events`.
-
-```bash
-docker exec -it kafka /opt/kafka/bin/kafka-topics.sh \
-  --create \
-  --topic user-events \
-  --bootstrap-server localhost:9092 \
-  --partitions 1 \
-  --replication-factor 1
-```
-
-Проверить существующие топики:
-
-```bash
-docker exec -it kafka /opt/kafka/bin/kafka-topics.sh \
-  --list \
-  --bootstrap-server localhost:9092
-```
-
-### 3. Запуск всей системы
-
-Порядок запуска (каждый модуль запускается отдельно, например из IntelliJ IDEA):
-
-1. PostgreSQL и Kafka: `docker compose up -d`
-2. Создать топик `user-events` (один раз)
-3. `discovery-server`, затем открыть http://localhost:8761
-4. `config-server`, затем проверить http://localhost:8888/user-service/default
-5. `user-service` и `notification-service`: через несколько секунд оба появятся в дашборде Eureka
-6. `api-gateway`
-
-Для запуска только этого сервиса достаточно шагов 1-4, затем:
-
-```bash
-mvn spring-boot:run
-```
-
-или запустить класс `UserServiceApplication` из IDE. Приложение стартует на `http://localhost:8082`.
-
-### 4. Остановка
-
-```bash
-docker compose stop     # остановить БД и Kafka, данные сохраняются
-docker compose start    # запустить снова
-docker compose down     # удалить контейнеры, данные остаются в томах
-```
-
-Полный сброс БД и Kafka (данные будут удалены):
-
-```bash
-docker compose down -v
-docker compose up -d
-```
-
-Скрипт `init.sql` выполняется только при первом запуске с пустым томом PostgreSQL. Если меняешь структуру таблицы, пересоздай том командой выше.
+Проверить, какие настройки получает сервис: `http://localhost:8888/user-service/default` (или `/docker`). Config-server должен быть запущен до сервиса, иначе `user-service` не стартует: это сознательное поведение.
 
 ## API
 
-Базовый URL (через шлюз): `http://localhost:8080/api`
-
-Напрямую к сервису: `http://localhost:8082/api`
+Базовый URL (через шлюз): `http://localhost:8080/api`. Напрямую к сервису: `http://localhost:8082/api`.
 
 | Метод  | URL               | Описание                                   | Успех            | Ошибки        |
 |--------|-------------------|--------------------------------------------|------------------|---------------|
@@ -329,7 +236,7 @@ docker compose up -d
 
 ## Swagger / OpenAPI
 
-Документация API генерируется библиотекой springdoc-openapi. Swagger UI доступен напрямую у сервиса:
+Документация API генерируется библиотекой springdoc-openapi. Swagger UI доступен напрямую у сервиса (через шлюз он не проксируется):
 
 | Что                         | URL                                      |
 |-----------------------------|------------------------------------------|
@@ -353,7 +260,7 @@ docker compose up -d
 
 ## Kafka Producer
 
-За отправку событий отвечает класс `UserEventProducerImpl` (интерфейс `UserEventProducer`). В качестве ключа сообщения используется email пользователя.
+За отправку событий отвечает класс `UserEventProducerImpl` (интерфейс `UserEventProducer`). В качестве ключа сообщения используется email пользователя, топик `user-events`.
 
 События отправляются в следующих случаях:
 
@@ -380,6 +287,13 @@ docker compose up -d
 Отправка выполняется после успешного commit транзакции БД. Если транзакция откатывается, событие не отправляется.
 
 Важно: текущая реализация не гарантирует доставку события при недоступности Kafka после commit БД. Для гарантированной доставки в дальнейшем можно использовать Transactional Outbox Pattern.
+
+Просмотреть события в топике (Docker):
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:29092 --topic user-events --from-beginning
+```
 
 ## Отказоустойчивость
 
@@ -420,7 +334,9 @@ mvn test
 
 Тестовая БД поднимается и удаляется автоматически и не затрагивает БД из `docker-compose.yml`. Схема в ней создаётся из `init.sql`, перед каждым тестом таблица очищается.
 
-Для тестов используется отдельный `src/test/resources/application.properties`: в нём отключены config-server и Eureka, поэтому тесты не требуют запущенной инфраструктуры.
+Для тестов используется отдельный `src/test/resources/application.properties`: в нём отключены config-server и Eureka, поэтому тесты не требуют запущенной инфраструктуры. При сборке Docker-образа тесты не запускаются.
+
+Проверка взаимодействия `user-service` с остальными модулями в контейнерах: `bash scripts/smoke-test.sh` из корня репозитория.
 
 ## Структура проекта
 
@@ -450,25 +366,35 @@ src/main/java/ru/rudnev/userservice/
 ├── mapper/
 │   └── UserMapper
 ├── producer/
-│   ├── UserEventProducer          
+│   ├── UserEventProducer          (интерфейс)
 │   └── impl/
-│       └── UserEventProducerImpl  
+│       └── UserEventProducerImpl  (реализация)
 ├── repository/
 │   └── UserRepository
 └── service/
-    ├── UserService               
+    ├── UserService                (интерфейс)
     └── impl/
-        └── UserServiceImpl        
+        └── UserServiceImpl        (реализация)
 
 src/main/resources/
-├── application.properties         
+├── application.properties         (имя приложения и адрес config-server)
 └── logback.xml
+
+src/test/resources/
+├── application.properties         (настройки тестов без config-server и Eureka)
+└── logback-test.xml
+
+init.sql                           (схема БД: используется compose и тестами)
 ```
 
 Контроллер зависит от интерфейса `UserService`, реализацию подставляет Spring. Entity наружу не отдаётся: контроллер работает только с DTO.
 
 ## Логи
 
-Пишутся в консоль (INFO и выше) и в файл `logs/user-service.log`. В файл также попадают SQL-запросы к БД. Настройка в `src/main/resources/logback.xml`.
+Пишутся в консоль (INFO и выше) и в файл `logs/user-service.log`. В файл также попадают SQL-запросы к БД. Настройка в `src/main/resources/logback.xml`. В Docker логи смотри командой `docker compose logs -f user-service`.
 
 В логах Kafka Producer можно увидеть информацию об отправке событий и возможных ошибках.
+
+## Health
+
+`GET http://localhost:8082/actuator/health` возвращает состояние сервиса (включая соединение с БД). Этот эндпоинт использует healthcheck в `docker-compose.yml`.
