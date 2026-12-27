@@ -1,6 +1,6 @@
-# USER APP
+# Микросервисная система управления пользователями
 
-Система состоит из пяти модулей. Вместе они реализуют паттерны API Gateway, Service Discovery, External Configuration, Circuit Breaker и событийное взаимодействие через Apache Kafka.
+Система состоит из пяти модулей. Вместе они реализуют паттерны API Gateway, Service Discovery, External Configuration, Circuit Breaker и событийное взаимодействие через Apache Kafka. Вся система разворачивается одной командой через Docker Compose.
 
 ## Модули
 
@@ -12,9 +12,15 @@
 | `discovery-server`     | 8761 | Eureka: реестр сервисов                                                     |
 | `config-server`        | 8888 | Spring Cloud Config: внешняя конфигурация всех сервисов                     |
 
-Подробности по сервисам: [user-service](user-service/README.md), [notification-service](notification-service/README.md).
+Подробности по модулям: [api-gateway](api-gateway/README.md), [user-service](user-service/README.md), [notification-service](notification-service/README.md), [discovery-server](discovery-server/README.md), [config-server](config-server/README.md).
 
-Инфраструктура: PostgreSQL (порт 5432) и Apache Kafka (порт 9092) запускаются в Docker.
+Инфраструктура в Docker Compose:
+
+| Контейнер  | Порт       | Назначение                                                      |
+|------------|------------|-----------------------------------------------------------------|
+| PostgreSQL | 5432       | база данных `user-service`                                      |
+| Kafka      | 9092       | брокер сообщений (для контейнеров внутри сети: `kafka:29092`)   |
+| Mailpit    | 8025       | тестовый SMTP-сервер с веб-интерфейсом: перехватывает письма    |
 
 ## Архитектура
 
@@ -43,7 +49,7 @@
  api-gateway, user-service и notification-service регистрируются
  в discovery-server (Eureka, :8761) и берут настройки с config-server (:8888).
  user-service хранит данные в PostgreSQL (:5432),
- notification-service отправляет письма через SMTP.
+ notification-service отправляет письма через SMTP (в Docker: Mailpit).
 ```
 
 ### Реализованные паттерны
@@ -68,113 +74,130 @@
 ├── discovery-server/         Eureka
 ├── notification-service/     уведомления
 ├── user-service/             пользователи
-│   ├── docker-compose.yml    PostgreSQL и Kafka
 │   └── init.sql              схема БД
+├── docker/
+│   └── Dockerfile            общий Dockerfile для всех модулей
+├── scripts/
+│   └── smoke-test.sh         проверка взаимодействия сервисов
+├── docker-compose.yml        вся система целиком
+├── .env.example              пример переменных окружения
+├── .dockerignore
+├── .gitattributes
 ├── .gitignore
 └── README.md
 ```
 
 ## Требования
 
-- JDK 17+
-- Maven 3.9+ (или запуск из IntelliJ IDEA со встроенным Maven)
-- Docker и Docker Compose (БД, Kafka и интеграционные тесты)
-- Почтовый ящик с доступом к SMTP для реальной отправки писем (по умолчанию Gmail с паролем приложения)
+- Docker и Docker Compose v2, для всей системы нужно около 6 ГБ памяти (Docker Desktop → Settings → Resources)
+- Git Bash (входит в Git for Windows) или любая bash-оболочка для скрипта проверки
+- Для запуска из IDE дополнительно: JDK 17+ и Maven 3.9+ (или встроенный Maven IntelliJ IDEA)
 
-## Быстрый старт
+## Быстрый старт (Docker Compose)
 
-### 1. PostgreSQL и Kafka
+Все команды выполняются из корня репозитория. Приложения, запущенные из IDE, нужно остановить: они занимают те же порты.
 
-Из папки `user-service`:
-
-```bash
-cd user-service
-docker compose up -d
-```
-
-Создать топик (один раз):
+### 1. Запуск
 
 ```bash
-docker exec -it kafka /opt/kafka/bin/kafka-topics.sh \
-  --create \
-  --topic user-events \
-  --bootstrap-server localhost:9092 \
-  --partitions 1 \
-  --replication-factor 1
+docker compose up -d --build
 ```
 
-Таблица `users` создаётся автоматически из `init.sql` при первом запуске БД.
+Первый запуск собирает пять образов (Maven скачивает зависимости) и занимает 5-10 минут. Следующие запуски используют кэш. Система стартует по цепочке и становится готовой примерно за 2-3 минуты:
 
-### 2. Почта
+1. PostgreSQL и Kafka; контейнер `kafka-init` создаёт топик `user-events` и завершается
+2. `discovery-server` и `config-server`
+3. `user-service` и `notification-service`
+4. `api-gateway`
 
-`notification-service` берёт логин и пароль почты из переменных окружения. Они не хранятся ни в репозитории, ни на config-server.
+Порядок обеспечивают healthcheck и `depends_on` в `docker-compose.yml`.
 
-Windows PowerShell:
-
-```powershell
-$env:MAIL_USERNAME="your-email@gmail.com"
-$env:MAIL_PASSWORD="your-app-password"
-```
-
-Linux/macOS:
+### 2. Состояние
 
 ```bash
-export MAIL_USERNAME="your-email@gmail.com"
-export MAIL_PASSWORD="your-app-password"
+docker compose ps
 ```
 
-В IntelliJ IDEA переменные задаются в Run Configuration → Environment variables.
+Все сервисы должны быть `healthy`. Контейнер `kafka-init` в статусе `Exited (0)`: это нормально, он выполнил свою задачу.
 
-Для Gmail нужна двухэтапная аутентификация и пароль приложения (не обычный пароль аккаунта).
-
-### 3. Запуск модулей
-
-Порядок важен: сервисы при старте читают настройки с config-server и регистрируются в Eureka.
-
-| №  | Модуль                 | Главный класс                      | Проверка                                                           |
-|----|------------------------|------------------------------------|--------------------------------------------------------------------|
-| 1  | `discovery-server`     | `DiscoveryServerApplication`       | http://localhost:8761 открывается                                  |
-| 2  | `config-server`        | `ConfigServerApplication`          | http://localhost:8888/user-service/default отдаёт настройки        |
-| 3  | `user-service`         | `UserServiceApplication`           | сервис появился в Eureka                                           |
-| 4  | `notification-service` | `NotificationServiceApplication`   | сервис появился в Eureka                                           |
-| 5  | `api-gateway`          | `ApiGatewayApplication`            | http://localhost:8080/api отдаёт ссылки на ресурсы                 |
-
-Каждый модуль запускается из IntelliJ IDEA (зелёная стрелка у главного класса) или из его папки командой:
+### 3. Проверка
 
 ```bash
-mvn spring-boot:run
+bash scripts/smoke-test.sh
 ```
 
-Чтобы открыть все модули в IntelliJ IDEA одним окном: `File → Open` на корне репозитория, затем в панели Maven кнопка `+` и выбрать `pom.xml` каждого модуля.
+Подробнее в разделе «Проверка взаимодействия сервисов».
 
-### 4. Проверка
+### 4. Остановка
 
-Все запросы отправляются на шлюз (порт 8080). Пример для HTTP-клиента IntelliJ (файл `requests.http`):
-
-```http
-### Точка входа (HATEOAS)
-GET http://localhost:8080/api
-
-### Создать пользователя (на email уйдёт письмо через Kafka)
-POST http://localhost:8080/api/users
-Content-Type: application/json
-
-{"name": "Иван", "email": "ivan@mail.ru", "age": 25}
-
-### Все пользователи
-GET http://localhost:8080/api/users
-
-### Удалить пользователя (на email уйдёт письмо об удалении)
-DELETE http://localhost:8080/api/users/1
-
-### Отправить уведомление напрямую, без Kafka
-POST http://localhost:8080/api/notifications/send
-Content-Type: application/json
-
-{"email": "ivan@mail.ru", "operation": "CREATED"}
+```bash
+docker compose stop      # остановить, данные сохраняются
+docker compose start     # запустить снова
+docker compose down      # удалить контейнеры, данные остаются в томах
+docker compose down -v   # удалить контейнеры и данные (БД и Kafka)
 ```
 
-Для bash те же запросы выполняются через `curl`. В Windows PowerShell удобнее HTTP-клиент IntelliJ, потому что `curl` там является псевдонимом другой команды (используй `curl.exe`), а кавычки в JSON приходится экранировать.
+Скрипт `init.sql` выполняется только при первом запуске с пустым томом PostgreSQL. Чтобы пересоздать БД, используй `docker compose down -v`.
+
+## Проверка взаимодействия сервисов
+
+### Автоматически
+
+### Автоматически
+
+```bash
+bash scripts/smoke-test.sh                      # основные проверки
+bash scripts/smoke-test.sh --circuit-breaker    # + остановка user-service, проверка fallback шлюза
+bash scripts/smoke-test.sh --kafka-resilience   # + остановка notification-service, события не теряются
+bash scripts/smoke-test.sh --all                # все проверки
+```
+
+Скрипт последовательно проверяет:
+
+| №  | Что проверяется                                                                              | Паттерн / связь                    |
+|----|----------------------------------------------------------------------------------------------|------------------------------------|
+| 1  | шлюз запущен                                                                                 | -                                  |
+| 2  | `api-gateway`, `user-service`, `notification-service` зарегистрированы в Eureka               | Service Discovery                  |
+| 3  | config-server отдаёт настройки профиля `docker` (БД `postgres`, SMTP `mailpit`)               | External Configuration             |
+| 4  | `GET /api` через шлюз доходит до `user-service`, ссылки HATEOAS указывают на шлюз            | API Gateway, lb:// через Eureka    |
+| 5  | создание пользователя (201), дубликат email (409), невалидные данные (400), чтение по id      | `user-service` + PostgreSQL        |
+| 6  | после создания в Mailpit приходит письмо                                                     | Kafka → `notification-service` → SMTP |
+| 7  | после удаления пользователя (204, затем 404) приходит второе письмо                          | то же для события `DELETED`        |
+| 8  | `POST /api/notifications/send` через шлюз отправляет письмо                                  | REST API `notification-service`    |
+| 9  | с ключом `--circuit-breaker`: при остановленном `user-service` шлюз отвечает 503 (fallback)   | Circuit Breaker                    |
+| 10 | с ключом `--circuit-breaker`: после запуска `user-service` шлюз снова отдаёт 200             | восстановление цепи                |
+| 11 | с ключом `--kafka-resilience`: пока `notification-service` остановлен, пользователь создаётся (201), а после запуска сервис дочитывает событие из Kafka и отправляет письмо | асинхронная связь через Kafka |
+
+Для проверки используется уникальный email (`smoke-<время>@example.com`), поэтому скрипт можно запускать повторно. Код возврата 0 означает, что все проверки пройдены.
+
+### Вручную
+
+1. **Eureka:** http://localhost:8761, в списке три приложения: `API-GATEWAY`, `USER-SERVICE`, `NOTIFICATION-SERVICE`.
+2. **Config-server:** http://localhost:8888/user-service/docker, в ответе `jdbc:postgresql://postgres:5432/user_service`.
+3. **Создание пользователя через шлюз:**
+
+   ```http
+   POST http://localhost:8080/api/users
+   Content-Type: application/json
+
+   {"name": "Иван", "email": "ivan@mail.ru", "age": 25}
+   ```
+
+4. **Письмо:** http://localhost:8025, в Mailpit появилось письмо «Регистрация аккаунта» для `ivan@mail.ru`.
+5. **Событие в Kafka:**
+
+   ```bash
+   docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+     --bootstrap-server kafka:29092 --topic user-events --from-beginning
+   ```
+
+6. **Данные в БД:**
+
+   ```bash
+   docker compose exec postgres psql -U postgres -d user_service -c "select id, name, email from users;"
+   ```
+
+7. **Удаление:** `DELETE http://localhost:8080/api/users/1`, в Mailpit появляется письмо «Удаление аккаунта».
 
 ## Адреса
 
@@ -182,7 +205,8 @@ Content-Type: application/json
 |---------------------------------------|------------------------------------------------------|
 | API через шлюз                        | http://localhost:8080/api                            |
 | Дашборд Eureka                        | http://localhost:8761                                |
-| Настройки сервиса на config-server    | http://localhost:8888/{имя-сервиса}/default          |
+| Настройки сервиса на config-server    | http://localhost:8888/{имя-сервиса}/default (или `/docker`) |
+| Письма (Mailpit)                      | http://localhost:8025                                |
 | Swagger UI user-service               | http://localhost:8082/swagger-ui.html                |
 | Swagger UI notification-service       | http://localhost:8081/swagger-ui.html                |
 | OpenAPI user-service / notification   | http://localhost:8082/v3/api-docs, http://localhost:8081/v3/api-docs |
@@ -213,9 +237,9 @@ Swagger UI сервисов не проксируется через шлюз, �
 
 ### notification-service
 
-| Метод | URL                          | Описание                              | Успех | Ошибки   |
-|-------|------------------------------|---------------------------------------|-------|----------|
-| POST  | `/api/notifications/send`    | отправить письмо без использования Kafka | 200 | 400, 500 |
+| Метод | URL                          | Описание                                  | Успех | Ошибки   |
+|-------|------------------------------|-------------------------------------------|-------|----------|
+| POST  | `/api/notifications/send`    | отправить письмо без использования Kafka  | 200   | 400, 500 |
 
 Подробности в [README notification-service](notification-service/README.md).
 
@@ -229,26 +253,72 @@ Swagger UI сервисов не проксируется через шлюз, �
 
 ## Конфигурация
 
-Настройки сервисов хранятся на `config-server`, в профиле `native`: файлы лежат в `config-server/src/main/resources/configurations/`.
+Настройки сервисов хранятся на `config-server`, в профиле `native`: файлы лежат в `config-server/src/main/resources/configurations/` и входят в его образ.
 
-| Файл                      | Кому отдаётся                       | Что внутри                                                    |
-|---------------------------|-------------------------------------|---------------------------------------------------------------|
-| `application.yml`         | всем сервисам                       | регистрация в Eureka                                          |
-| `user-service.properties` | `user-service`                      | порт, БД, JPA, Kafka producer, Swagger                        |
-| `notification-service.yml`| `notification-service`              | порт, Kafka consumer, SMTP-сервер, Swagger                    |
-| `api-gateway.yml`         | `api-gateway`                       | порт, маршруты, параметры circuit breaker                     |
+| Файл                              | Кому отдаётся                       | Что внутри                                                    |
+|-----------------------------------|-------------------------------------|---------------------------------------------------------------|
+| `application.yml`                 | всем сервисам                       | регистрация в Eureka (адреса `localhost`)                     |
+| `user-service.properties`         | `user-service`                      | порт, БД, JPA, Kafka producer, Swagger                        |
+| `notification-service.yml`        | `notification-service`              | порт, Kafka consumer, SMTP-сервер, Swagger                    |
+| `api-gateway.yml`                 | `api-gateway`                       | порт, маршруты, параметры circuit breaker                     |
+| `application-docker.yml`          | всем сервисам, профиль `docker`     | адрес Eureka `discovery-server`, ускоренное обновление реестра |
+| `user-service-docker.properties`  | `user-service`, профиль `docker`    | БД `postgres:5432`, Kafka `kafka:29092`                       |
+| `notification-service-docker.yml` | `notification-service`, профиль `docker` | Kafka `kafka:29092`, SMTP `mailpit:1025`                 |
 
-В самом сервисе остаются только имя приложения и адрес config-server (`spring.config.import`). Сервис без доступного config-server не стартует: это сознательное поведение.
+### Профили
 
-Чтобы изменить настройку, поправь файл в `config-server`, перезапусти `config-server`, затем нужный сервис.
+- **Без профиля** (запуск из IDE): адреса `localhost`.
+- **Профиль `docker`** (контейнеры): `docker-compose.yml` запускает сервисы с `SPRING_PROFILES_ACTIVE=docker`, config-server добавляет к обычным настройкам файлы `*-docker.*`. Они переопределяют только адреса: контейнеры обращаются друг к другу по именам сервисов.
+
+В самом сервисе остаются только имя приложения и адрес config-server (`spring.config.import`). Сервис без доступного config-server не стартует: это сознательное поведение, в Docker его обеспечивает `depends_on`.
+
+Чтобы изменить настройку, поправь файл в `config-server`, пересобери и перезапусти его, затем перезапусти нужный сервис:
+
+```bash
+docker compose up -d --build config-server
+docker compose restart user-service
+```
 
 ### Переменные окружения
 
-| Переменная          | Кому нужна             | Значение по умолчанию     | Описание                    |
-|---------------------|------------------------|---------------------------|-----------------------------|
-| `CONFIG_SERVER_URL` | сервисы и шлюз         | `http://localhost:8888`   | адрес config-server         |
-| `MAIL_USERNAME`     | `notification-service` | нет, обязательна          | email отправителя           |
-| `MAIL_PASSWORD`     | `notification-service` | нет, обязательна          | пароль приложения           |
+| Переменная          | Кому нужна             | Значение по умолчанию                      | Описание                                  |
+|---------------------|------------------------|--------------------------------------------|-------------------------------------------|
+| `CONFIG_SERVER_URL` | сервисы и шлюз         | `http://localhost:8888` (в Docker: `http://config-server:8888`) | адрес config-server |
+| `MAIL_USERNAME`     | `notification-service` | в Docker: `notifications@example.com`      | email отправителя                         |
+| `MAIL_PASSWORD`     | `notification-service` | в Docker: `not-used`                       | пароль приложения                         |
+
+В Docker значения `MAIL_*` по умолчанию подходят, потому что Mailpit не требует авторизации. Свои значения задаются в файле `.env` (образец: `.env.example`).
+
+### Настоящий SMTP в Docker
+
+По умолчанию письма перехватывает Mailpit. Чтобы отправлять настоящие письма (например, через Gmail):
+
+1. Создай `.env` из `.env.example` и впиши `MAIL_USERNAME` и `MAIL_PASSWORD` (для Gmail нужна двухэтапная аутентификация и пароль приложения).
+2. В `config-server/.../configurations/notification-service-docker.yml` замени блок `mail`:
+
+   ```yaml
+   spring:
+     mail:
+       host: smtp.gmail.com
+       port: 587
+       properties:
+         mail:
+           smtp:
+             auth: true
+             starttls:
+               enable: true
+               required: true
+   ```
+
+3. Пересобери config-server и перезапусти сервис:
+
+   ```bash
+   docker compose up -d --build config-server
+   docker compose up -d notification-service
+   docker compose restart notification-service
+   ```
+
+Файл `.env` не попадает в Git (он в `.gitignore`).
 
 ## Отказоустойчивость
 
@@ -264,12 +334,14 @@ Swagger UI сервисов не проксируется через шлюз, �
 
 Параметры лежат в `config-server/.../configurations/api-gateway.yml`.
 
-Как проверить:
+Как проверить в Docker:
 
-1. Останови `user-service`.
+1. `docker compose stop user-service`
 2. Несколько раз выполни `GET http://localhost:8080/api/users`: придёт 503 с полем `"service": "user-service"`.
 3. После пяти неудачных вызовов цепь размыкается, и ответы приходят мгновенно.
-4. Запусти `user-service` снова: через 10 секунд шлюз пропустит пробные запросы, и работа восстановится.
+4. `docker compose start user-service`: через 10 секунд шлюз пропустит пробные запросы, и работа восстановится (после старта сервиса и его регистрации в Eureka, около минуты).
+
+Те же шаги выполняет `bash scripts/smoke-test.sh --circuit-breaker`.
 
 ## Тесты
 
@@ -283,25 +355,19 @@ Swagger UI сервисов не проксируется через шлюз, �
 | `api-gateway`          | fallback-контроллер шлюза                                                                         | не нужен |
 | `discovery-server`, `config-server` | запуск контекста приложения                                                          | не нужен |
 
-Тестам не нужны запущенные config-server и Eureka: в тестовых ресурсах сервисов они отключены. Тестовые БД и Kafka поднимаются в отдельных контейнерах и не затрагивают инфраструктуру из `docker-compose.yml`.
+Тестам не нужны запущенные config-server и Eureka: в тестовых ресурсах сервисов они отключены. Тестовые БД и Kafka поднимаются в отдельных контейнерах и не затрагивают окружение из `docker-compose.yml`. При сборке образов тесты не запускаются.
 
-## Остановка
+Сквозная проверка всей системы в контейнерах: `scripts/smoke-test.sh`.
 
-Из папки `user-service`:
+## Управление окружением
 
-```bash
-docker compose stop     # остановить БД и Kafka, данные сохраняются
-docker compose start    # запустить снова
-docker compose down     # удалить контейнеры, данные остаются в томах
-```
-
-Полный сброс БД и Kafka (данные будут удалены):
-
-```bash
-docker compose down -v
-docker compose up -d
-```
-
-Скрипт `init.sql` выполняется только при первом запуске с пустым томом. После сброса топик `user-events` нужно создать заново.
-
-Spring-модули останавливаются остановкой процессов в IDE или `Ctrl+C`.
+| Задача                                | Команда                                                          |
+|---------------------------------------|------------------------------------------------------------------|
+| логи сервиса                          | `docker compose logs -f user-service`                            |
+| состояние и здоровье                  | `docker compose ps`                                              |
+| пересобрать и перезапустить сервис    | `docker compose up -d --build user-service`                      |
+| перезапустить без пересборки          | `docker compose restart user-service`                            |
+| остановить один сервис                | `docker compose stop user-service`                               |
+| список топиков Kafka                  | `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list` |
+| консоль PostgreSQL                    | `docker compose exec postgres psql -U postgres -d user_service`  |
+| полный сброс (данные будут удалены)   | `docker compose down -v`                                         |
